@@ -11,6 +11,11 @@ from bs4 import BeautifulSoup
 
 from .utils import BREAK_TIME, FMS_BASE_URL, RETRY_PERIOD, fix_json
 
+GPO_PRODUCT_CARD_JSON_RE = re.compile(
+    r"<!-- BEGIN app snippet: gpo-product-card-json -->\s*(\{.*?\})\s*<!-- END app snippet -->",
+    re.DOTALL,
+)
+
 
 @dataclass
 class Variant:
@@ -129,10 +134,10 @@ class FindMeStoreItemList:
                 variant.quantity = max(quantities.get(variant.id, 0), -1)
 
     def _fetch_quantities(self, page: int) -> Mapping[int, int]:
-        """Fetches the quantities from search API. Returns a mapping of variant IDs to quantities."""
+        """Fetches the quantities from collection pages (Globo PreOrder JSON). Returns a mapping of variant IDs to quantities."""
         while True:
             res = self._session.get(
-                f"{FMS_BASE_URL}/search?view=preorderjson&q=*&page={page}"
+                f"{FMS_BASE_URL}/collections/all?filter.v.availability=1&page={page}"
             )
             if res.status_code == 200:
                 break
@@ -143,14 +148,15 @@ class FindMeStoreItemList:
                 time.sleep(RETRY_PERIOD)
             else:
                 raise ValueError(
-                    f"Failed to fetch search result at page {page}: [{res.status_code}] {res.text}"
+                    f"Failed to fetch collection page {page}: [{res.status_code}] {res.text}"
                 )
-        return {
-            variant["id"]: variant["inventory_quantity"]
-            for product in json.loads(fix_json(res.text))
-            for variant in product.get("variants", [])
-            if variant["available"]
-        }
+        quantities: dict[int, int] = {}
+        for block in GPO_PRODUCT_CARD_JSON_RE.findall(res.text):
+            product = json.loads(fix_json(block))
+            for variant in product.get("variants", []):
+                if variant.get("available"):
+                    quantities[variant["id"]] = variant["inventory_quantity"]
+        return quantities
 
     def _parse_timestamp(self, timestamp: str) -> datetime:
         """Parses a timestamp string into a datetime object."""
