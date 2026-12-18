@@ -262,7 +262,7 @@ class FindMeStoreItemList:
                 )
 
         soup = BeautifulSoup(res.text, "html.parser")
-        order_term_elem = soup.select_one("p.orderTerm")
+        order_term_elem = soup.select_one("p.order_orderterm, p.orderTerm")
         if not order_term_elem:
             print(f"No order term found from {link}")
             return None
