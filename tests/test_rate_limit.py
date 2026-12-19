@@ -114,7 +114,11 @@ class RateLimitTests(unittest.TestCase):
         }
         page2 = _mock_response(200)
         page2.json.return_value = {"collections": []}
-        fms._session.get = MagicMock(side_effect=[page1, page2])
+        homepage = _mock_response(
+            200,
+            text='<a href="https://findmestore.thinkr.jp/collections/asu-bema_goods_holiday-collection" class="main-slider-link"><img src="//findmestore.thinkr.jp/cdn/shop/files/asubema_holiday_PC.jpg?v=1" class="main-slider-image-pc"></a>',
+        )
+        fms._session.get = MagicMock(side_effect=[page1, page2, homepage])
 
         cols = fms.get_collections()
         self.assertEqual(len(cols), 1)
@@ -123,7 +127,10 @@ class RateLimitTests(unittest.TestCase):
             cols[0].link,
             "https://findmestore.thinkr.jp/collections/asu-bema_goods_holiday-collection",
         )
-        self.assertEqual(cols[0].image_url, "https://cdn.example.com/banner.jpg")
+        self.assertEqual(
+            cols[0].image_url,
+            "https://findmestore.thinkr.jp/cdn/shop/files/asubema_holiday_PC.jpg?v=1",
+        )
         self.assertEqual(cols[0].products_count, 8)
 
 

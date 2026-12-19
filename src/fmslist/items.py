@@ -194,8 +194,8 @@ class FindMeStoreItemList:
             self._fill_preorder_period(items, skip_preorder_ids=skip_preorder_ids)
         return items
 
-    def get_collections(self) -> list[CollectionDetails]:
-        """Fetches all published collections from /collections.json."""
+    def get_collections(self, fill_banners: bool = True) -> list[CollectionDetails]:
+        """Fetches all published collections from /collections.json, optionally enriching banner images from homepage."""
         all_collections: list[CollectionDetails] = []
         seen_ids: set[int] = set()
         page = 1
@@ -213,8 +213,43 @@ class FindMeStoreItemList:
                 print(f"Error fetching collections: {e}")
                 break
 
+        if fill_banners and all_collections:
+            try:
+                banners = self._fetch_homepage_collection_banners()
+                for col in all_collections:
+                    if col.handle in banners:
+                        col.image_url = banners[col.handle]
+            except Exception as e:
+                print(f"Failed fetching homepage collection banners: {e}")
+
         all_collections.sort(key=lambda c: c.published_at, reverse=True)
         return all_collections
+
+    def _fetch_homepage_collection_banners(self) -> dict[str, str]:
+        """Extract collection handle -> banner image URL from homepage slider/links."""
+        res = self._get(f"{FMS_BASE_URL}/")
+        soup = BeautifulSoup(res.text, "html.parser")
+        banners: dict[str, str] = {}
+        for anchor in soup.select('a[href*="/collections/"]'):
+            href = str(anchor.get("href") or "")
+            m = re.search(r"/collections/([^/?#]+)", href)
+            if not m:
+                continue
+            handle = m.group(1)
+            if handle in banners:
+                continue
+            img = anchor.select_one("img.main-slider-image-pc") or anchor.select_one("img")
+            if not img:
+                continue
+            src = str(img.get("src") or "").strip()
+            if not src:
+                continue
+            if src.startswith("//"):
+                src = f"https:{src}"
+            elif src.startswith("/"):
+                src = f"{FMS_BASE_URL}{src}"
+            banners[handle] = src
+        return banners
 
     def _parse_collection(self, col: dict) -> CollectionDetails:
         image = col.get("image") or {}
