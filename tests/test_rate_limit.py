@@ -96,6 +96,36 @@ class RateLimitTests(unittest.TestCase):
         fms._fill_preorder_period(items, skip_preorder_ids={1})
         fms._fetch_preorder_period.assert_called_once_with("https://example.com/2")
 
+    def test_get_collections_parses_and_deduplicates(self) -> None:
+        fms = FindMeStoreItemList(request_interval=0.0)
+        page1 = _mock_response(200)
+        page1.json.return_value = {
+            "collections": [
+                {
+                    "id": 100,
+                    "handle": "asu-bema_goods_holiday-collection",
+                    "title": "明透・琶舞「Holiday Collection」",
+                    "published_at": "2026-12-19T18:00:00+09:00",
+                    "updated_at": "2026-12-19T18:01:00+09:00",
+                    "image": {"src": "https://cdn.example.com/banner.jpg"},
+                    "products_count": 8,
+                }
+            ]
+        }
+        page2 = _mock_response(200)
+        page2.json.return_value = {"collections": []}
+        fms._session.get = MagicMock(side_effect=[page1, page2])
+
+        cols = fms.get_collections()
+        self.assertEqual(len(cols), 1)
+        self.assertEqual(cols[0].id, 100)
+        self.assertEqual(
+            cols[0].link,
+            "https://findmestore.thinkr.jp/collections/asu-bema_goods_holiday-collection",
+        )
+        self.assertEqual(cols[0].image_url, "https://cdn.example.com/banner.jpg")
+        self.assertEqual(cols[0].products_count, 8)
+
 
 if __name__ == "__main__":
     unittest.main()

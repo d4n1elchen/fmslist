@@ -87,6 +87,20 @@ class ItemDetails:
     preorder_period: Period | None = None
 
 
+@dataclass
+class CollectionDetails:
+    """A class to hold details of a Shopify collection."""
+
+    id: int
+    handle: str
+    title: str
+    link: str
+    image_url: str | None
+    products_count: int
+    published_at: datetime
+    updated_at: datetime
+
+
 class FindMeStoreItemList:
     """A class to scrape the Find Me Store (FMS) list from the specified URL."""
 
@@ -179,6 +193,47 @@ class FindMeStoreItemList:
         if fill_preorder_period:
             self._fill_preorder_period(items, skip_preorder_ids=skip_preorder_ids)
         return items
+
+    def get_collections(self) -> list[CollectionDetails]:
+        """Fetches all published collections from /collections.json."""
+        all_collections: list[CollectionDetails] = []
+        seen_ids: set[int] = set()
+        page = 1
+        while True:
+            try:
+                batch = self._fetch_collections(page)
+                if not batch:
+                    break
+                for col in batch:
+                    if col.id not in seen_ids:
+                        seen_ids.add(col.id)
+                        all_collections.append(col)
+                page += 1
+            except ValueError as e:
+                print(f"Error fetching collections: {e}")
+                break
+
+        all_collections.sort(key=lambda c: c.published_at, reverse=True)
+        return all_collections
+
+    def _parse_collection(self, col: dict) -> CollectionDetails:
+        image = col.get("image") or {}
+        image_url = image.get("src") if isinstance(image, dict) else None
+        return CollectionDetails(
+            id=int(col["id"]),
+            handle=str(col["handle"]),
+            title=str(col["title"]),
+            link=f"{FMS_BASE_URL}/collections/{col['handle']}",
+            image_url=image_url,
+            products_count=int(col.get("products_count", 0)),
+            published_at=self._parse_timestamp(col["published_at"]),
+            updated_at=self._parse_timestamp(col["updated_at"]),
+        )
+
+    def _fetch_collections(self, page: int) -> list[CollectionDetails]:
+        res = self._get(f"{FMS_BASE_URL}/collections.json?limit=250&page={page}")
+        collections = res.json().get("collections", [])
+        return [self._parse_collection(c) for c in collections]
 
     def _fill_preorder_period(
         self,
