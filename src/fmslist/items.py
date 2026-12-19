@@ -1,20 +1,54 @@
 import json
+import random
 import re
 import time
 from dataclasses import dataclass
-from datetime import datetime
-from typing import Mapping
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+from typing import Collection, Mapping
 
 import pytz
 import requests
 from bs4 import BeautifulSoup
 
-from .utils import BREAK_TIME, FMS_BASE_URL, RETRY_PERIOD, fix_json
+from .utils import (
+    BREAK_TIME,
+    FMS_BASE_URL,
+    MAX_RETRIES,
+    MAX_RETRY_WAIT,
+    REQUEST_TIMEOUT,
+    RETRY_PERIOD,
+    fix_json,
+)
 
 GPO_PRODUCT_CARD_JSON_RE = re.compile(
     r"<!-- BEGIN app snippet: gpo-product-card-json -->\s*(\{.*?\})\s*<!-- END app snippet -->",
     re.DOTALL,
 )
+
+
+class RateLimitError(RuntimeError):
+    """Raised when FindMeStore continues returning HTTP 429 after max retries."""
+
+
+def _parse_retry_after(header_value: str | None) -> float | None:
+    """Parse an HTTP Retry-After header (seconds or HTTP-date) into seconds."""
+    if not header_value:
+        return None
+    val = header_value.strip()
+    try:
+        seconds = float(val)
+        return max(seconds, 0.0)
+    except ValueError:
+        pass
+    try:
+        target = parsedate_to_datetime(val)
+        if target.tzinfo is None:
+            target = target.replace(tzinfo=timezone.utc)
+        delta = (target.astimezone(timezone.utc) - datetime.now(timezone.utc)).total_seconds()
+        return max(delta, 0.0)
+    except (TypeError, ValueError):
+        return None
 
 
 @dataclass
@@ -56,30 +90,106 @@ class ItemDetails:
 class FindMeStoreItemList:
     """A class to scrape the Find Me Store (FMS) list from the specified URL."""
 
-    def __init__(self):
+    def __init__(
+        self,
+        *,
+        request_interval: float = BREAK_TIME,
+        max_retries: int = MAX_RETRIES,
+        base_retry_wait: float = RETRY_PERIOD,
+        max_retry_wait: float = MAX_RETRY_WAIT,
+        timeout: float = REQUEST_TIMEOUT,
+    ):
         self._session = requests.Session()
         self._session.headers.update(
             {
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36"
             }
         )
+        self._request_interval = max(float(request_interval), 0.0)
+        self._max_retries = max(int(max_retries), 0)
+        self._base_retry_wait = max(float(base_retry_wait), 0.1)
+        self._max_retry_wait = max(float(max_retry_wait), self._base_retry_wait)
+        self._timeout = float(timeout)
+        self._last_request_at: float | None = None
+
+    def _wait_rate_limit_slot(self) -> None:
+        """Ensure at least `request_interval` seconds elapsed since the last request."""
+        if self._last_request_at is not None and self._request_interval > 0:
+            elapsed = time.monotonic() - self._last_request_at
+            remaining = self._request_interval - elapsed
+            if remaining > 0:
+                time.sleep(remaining)
+
+    def _get(self, url: str) -> requests.Response:
+        """Perform a polite HTTP GET with pacing, Retry-After support, and exponential backoff."""
+        for attempt in range(self._max_retries + 1):
+            self._wait_rate_limit_slot()
+            self._last_request_at = time.monotonic()
+            try:
+                res = self._session.get(url, timeout=self._timeout)
+            except requests.RequestException as exc:
+                if attempt >= self._max_retries:
+                    raise ValueError(f"Request failed for {url} after {attempt + 1} attempts: {exc}") from exc
+                wait = min(self._base_retry_wait * (2**attempt), self._max_retry_wait)
+                wait += random.uniform(0.0, 2.0)
+                print(
+                    f"Request error ({exc}), waiting {wait:.1f}s before retry {attempt + 1}/{self._max_retries} for {url}..."
+                )
+                time.sleep(wait)
+                continue
+
+            if res.status_code == 200:
+                return res
+
+            if res.status_code == 429 or 500 <= res.status_code < 600:
+                if attempt >= self._max_retries:
+                    if res.status_code == 429:
+                        raise RateLimitError(
+                            f"Rate limit (429) persisted after {self._max_retries} retries for {url}"
+                        )
+                    raise ValueError(
+                        f"Server error [{res.status_code}] persisted after {self._max_retries} retries for {url}"
+                    )
+                retry_after = _parse_retry_after(res.headers.get("Retry-After"))
+                backoff = min(self._base_retry_wait * (2**attempt), self._max_retry_wait)
+                wait = max(retry_after or 0.0, backoff) + random.uniform(0.0, 2.0)
+                print(
+                    f"HTTP {res.status_code} for {url}, waiting {wait:.1f}s "
+                    f"(retry {attempt + 1}/{self._max_retries})..."
+                )
+                time.sleep(wait)
+                continue
+
+            raise ValueError(f"Failed to fetch {url}: [{res.status_code}] {res.text}")
+
+        raise ValueError(f"Exhausted retries for {url}")
 
     def get_items(
-        self, fill_quantity: bool = True, fill_preorder_period: bool = False
+        self,
+        fill_quantity: bool = True,
+        fill_preorder_period: bool = False,
+        skip_preorder_ids: Collection[int] | None = None,
     ) -> list[ItemDetails]:
-        """Fetches items from the FMS list and optionally fills their quantities."""
+        """Fetches items from the FMS list and optionally fills their quantities and preorder periods."""
         if fill_preorder_period and not fill_quantity:
             raise ValueError("Preorder period is requiring quantity to work.")
         items = self._fetch_items()
         if fill_quantity:
             self._fill_quantities(items)
         if fill_preorder_period:
-            self._fill_preorder_period(items)
+            self._fill_preorder_period(items, skip_preorder_ids=skip_preorder_ids)
         return items
 
-    def _fill_preorder_period(self, items: list[ItemDetails]):
+    def _fill_preorder_period(
+        self,
+        items: list[ItemDetails],
+        skip_preorder_ids: Collection[int] | None = None,
+    ):
         """Fills the preorder period for possibly preorder items. Need the quantity be filled before calling this."""
+        skip_set = set(skip_preorder_ids) if skip_preorder_ids else set()
         for item in items:
+            if item.id in skip_set:
+                continue
             maybe_preorder = False
             for variant in item.variants:
                 if variant.quantity > 5000:
@@ -87,7 +197,6 @@ class FindMeStoreItemList:
                     maybe_preorder = True
                     break
             if maybe_preorder:
-                time.sleep(BREAK_TIME)
                 period = self._fetch_preorder_period(item.link)
                 if period:
                     item.preorder_period = period
@@ -135,21 +244,9 @@ class FindMeStoreItemList:
 
     def _fetch_quantities(self, page: int) -> Mapping[int, int]:
         """Fetches the quantities from collection pages (Globo PreOrder JSON). Returns a mapping of variant IDs to quantities."""
-        while True:
-            res = self._session.get(
-                f"{FMS_BASE_URL}/collections/all?filter.v.availability=1&page={page}"
-            )
-            if res.status_code == 200:
-                break
-            elif res.status_code == 429:
-                print(
-                    f"Rate limit exceeded, waiting {RETRY_PERIOD}s before retrying page {page}..."
-                )
-                time.sleep(RETRY_PERIOD)
-            else:
-                raise ValueError(
-                    f"Failed to fetch collection page {page}: [{res.status_code}] {res.text}"
-                )
+        res = self._get(
+            f"{FMS_BASE_URL}/collections/all?filter.v.availability=1&page={page}"
+        )
         quantities: dict[int, int] = {}
         for block in GPO_PRODUCT_CARD_JSON_RE.findall(res.text):
             product = json.loads(fix_json(block))
@@ -197,21 +294,7 @@ class FindMeStoreItemList:
 
     def _fetch_products(self, page: int) -> list[ItemDetails]:
         """Fetches the products from the FMS list."""
-        while True:
-            res = self._session.get(
-                f"{FMS_BASE_URL}/products.json?limit=250&page={page}"
-            )
-            if res.status_code == 200:
-                break
-            elif res.status_code == 429:
-                print(
-                    f"Rate limit exceeded, waiting {RETRY_PERIOD}s before retrying page {page}..."
-                )
-                time.sleep(RETRY_PERIOD)
-            else:
-                raise ValueError(
-                    f"Failed to fetch products at page {page}: [{res.status_code}] {res.text}"
-                )
+        res = self._get(f"{FMS_BASE_URL}/products.json?limit=250&page={page}")
         products = res.json().get("products", [])
         return [self._parse_product(product) for product in products]
 
@@ -247,19 +330,7 @@ class FindMeStoreItemList:
 
     def _fetch_preorder_period(self, link: str) -> Period | None:
         """Fetches the preorder period from the product page."""
-        while True:
-            res = self._session.get(link)
-            if res.status_code == 200:
-                break
-            elif res.status_code == 429:
-                print(
-                    f"Rate limit exceeded, waiting {RETRY_PERIOD}s before retrying link {link}..."
-                )
-                time.sleep(RETRY_PERIOD)
-            else:
-                raise ValueError(
-                    f"Failed to fetch product page {link}: [{res.status_code}] {res.text}"
-                )
+        res = self._get(link)
 
         soup = BeautifulSoup(res.text, "html.parser")
         order_term_elem = soup.select_one("p.order_orderterm, p.orderTerm")
