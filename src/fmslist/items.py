@@ -25,6 +25,8 @@ GPO_PRODUCT_CARD_JSON_RE = re.compile(
     r"<!-- BEGIN app snippet: gpo-product-card-json -->\s*(\{.*?\})\s*<!-- END app snippet -->",
     re.DOTALL,
 )
+NON_PREORDER_PRODUCT_TYPES = frozenset({"デジタルコンテンツ"})
+MAX_ADAPTIVE_INTERVAL = 10.0
 
 
 class RateLimitError(RuntimeError):
@@ -120,6 +122,7 @@ class FindMeStoreItemList:
             }
         )
         self._request_interval = max(float(request_interval), 0.0)
+        self._current_request_interval = self._request_interval
         self._max_retries = max(int(max_retries), 0)
         self._base_retry_wait = max(float(base_retry_wait), 0.1)
         self._max_retry_wait = max(float(max_retry_wait), self._base_retry_wait)
@@ -127,12 +130,22 @@ class FindMeStoreItemList:
         self._last_request_at: float | None = None
 
     def _wait_rate_limit_slot(self) -> None:
-        """Ensure at least `request_interval` seconds elapsed since the last request."""
-        if self._last_request_at is not None and self._request_interval > 0:
+        """Ensure at least `_current_request_interval` seconds elapsed since the last request."""
+        if self._last_request_at is not None and self._current_request_interval > 0:
             elapsed = time.monotonic() - self._last_request_at
-            remaining = self._request_interval - elapsed
+            remaining = self._current_request_interval - elapsed
             if remaining > 0:
                 time.sleep(remaining)
+
+    def _slow_down_pacing(self) -> None:
+        """Adaptively increase the inter-request interval after a 429 response."""
+        if self._request_interval <= 0:
+            return
+        next_interval = max(
+            self._current_request_interval * 1.5,
+            self._current_request_interval + 1.0,
+        )
+        self._current_request_interval = min(next_interval, MAX_ADAPTIVE_INTERVAL)
 
     def _get(self, url: str) -> requests.Response:
         """Perform a polite HTTP GET with pacing, Retry-After support, and exponential backoff."""
@@ -156,6 +169,8 @@ class FindMeStoreItemList:
                 return res
 
             if res.status_code == 429 or 500 <= res.status_code < 600:
+                if res.status_code == 429:
+                    self._slow_down_pacing()
                 if attempt >= self._max_retries:
                     if res.status_code == 429:
                         raise RateLimitError(
@@ -169,7 +184,7 @@ class FindMeStoreItemList:
                 wait = max(retry_after or 0.0, backoff) + random.uniform(0.0, 2.0)
                 print(
                     f"HTTP {res.status_code} for {url}, waiting {wait:.1f}s "
-                    f"(retry {attempt + 1}/{self._max_retries})..."
+                    f"(retry {attempt + 1}/{self._max_retries}, interval={self._current_request_interval:.1f}s)..."
                 )
                 time.sleep(wait)
                 continue
@@ -208,6 +223,8 @@ class FindMeStoreItemList:
                     if col.id not in seen_ids:
                         seen_ids.add(col.id)
                         all_collections.append(col)
+                if len(batch) < 250:
+                    break
                 page += 1
             except ValueError as e:
                 print(f"Error fetching collections: {e}")
@@ -280,6 +297,8 @@ class FindMeStoreItemList:
         for item in items:
             if item.id in skip_set:
                 continue
+            if item.product_type in NON_PREORDER_PRODUCT_TYPES:
+                continue
             maybe_preorder = False
             for variant in item.variants:
                 if variant.quantity > 5000:
@@ -287,7 +306,13 @@ class FindMeStoreItemList:
                     maybe_preorder = True
                     break
             if maybe_preorder:
-                period = self._fetch_preorder_period(item.link)
+                try:
+                    period = self._fetch_preorder_period(item.link)
+                except RateLimitError as e:
+                    print(
+                        f"Skipping remaining preorder period fetches due to rate limit: {e}"
+                    )
+                    break
                 if period:
                     item.preorder_period = period
 
@@ -300,8 +325,8 @@ class FindMeStoreItemList:
                 # Fetch the first page of products
                 items = self._fetch_products(page)
                 all_items.extend(items)
-                if not items:
-                    break  # No products found, exit the loop
+                if len(items) < 250:
+                    break  # Reached the last page
                 page += 1
             except ValueError as e:
                 print(f"Error fetching products: {e}")

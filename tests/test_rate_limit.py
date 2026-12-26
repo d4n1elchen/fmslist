@@ -112,13 +112,11 @@ class RateLimitTests(unittest.TestCase):
                 }
             ]
         }
-        page2 = _mock_response(200)
-        page2.json.return_value = {"collections": []}
         homepage = _mock_response(
             200,
             text='<a href="https://findmestore.thinkr.jp/collections/asu-bema_goods_holiday-collection" class="main-slider-link"><img src="//findmestore.thinkr.jp/cdn/shop/files/asubema_holiday_PC.jpg?v=1" class="main-slider-image-pc"></a>',
         )
-        fms._session.get = MagicMock(side_effect=[page1, page2, homepage])
+        fms._session.get = MagicMock(side_effect=[page1, homepage])
 
         cols = fms.get_collections()
         self.assertEqual(len(cols), 1)
@@ -132,6 +130,86 @@ class RateLimitTests(unittest.TestCase):
             "https://findmestore.thinkr.jp/cdn/shop/files/asubema_holiday_PC.jpg?v=1",
         )
         self.assertEqual(cols[0].products_count, 8)
+
+    def test_digital_content_skipped_in_preorder_period(self) -> None:
+        fms = FindMeStoreItemList(request_interval=0.0)
+        fms._fetch_preorder_period = MagicMock(return_value=None)
+        now = datetime(2026, 12, 1, tzinfo=timezone.utc)
+        items = [
+            ItemDetails(
+                id=1,
+                title="Digital Book",
+                vendor="少女革命計画",
+                image_urls=[],
+                link="https://example.com/digital",
+                product_type="デジタルコンテンツ",
+                published_at=now,
+                created_at=now,
+                variants=[Variant(10, "", "1000", True, 9910, now)],
+            ),
+            ItemDetails(
+                id=2,
+                title="Physical Preorder",
+                vendor="KAF",
+                image_urls=[],
+                link="https://example.com/physical",
+                product_type="アクリルスタンド・アクリルパネル",
+                published_at=now,
+                created_at=now,
+                variants=[Variant(20, "", "2000", True, 9999, now)],
+            ),
+        ]
+
+        fms._fill_preorder_period(items)
+        fms._fetch_preorder_period.assert_called_once_with("https://example.com/physical")
+
+    def test_preorder_rate_limit_skips_remaining_without_aborting(self) -> None:
+        fms = FindMeStoreItemList(request_interval=0.0)
+        fms._fetch_preorder_period = MagicMock(side_effect=RateLimitError("429"))
+        now = datetime(2026, 12, 1, tzinfo=timezone.utc)
+        items = [
+            ItemDetails(
+                id=1,
+                title="Item 1",
+                vendor="KAF",
+                image_urls=[],
+                link="https://example.com/1",
+                product_type="CD",
+                published_at=now,
+                created_at=now,
+                variants=[Variant(10, "", "1000", True, 9999, now)],
+            ),
+            ItemDetails(
+                id=2,
+                title="Item 2",
+                vendor="KAF",
+                image_urls=[],
+                link="https://example.com/2",
+                product_type="CD",
+                published_at=now,
+                created_at=now,
+                variants=[Variant(20, "", "1000", True, 9999, now)],
+            ),
+        ]
+
+        fms._fill_preorder_period(items)
+        fms._fetch_preorder_period.assert_called_once_with("https://example.com/1")
+
+    @patch("fmslist.items.random.uniform", return_value=0.0)
+    @patch("fmslist.items.time.sleep")
+    def test_429_adaptively_increases_request_interval(self, _mock_sleep, _mock_rand) -> None:
+        fms = FindMeStoreItemList(request_interval=2.0, max_retries=2, base_retry_wait=10.0)
+        fms._session.get = MagicMock(
+            side_effect=[
+                _mock_response(429, headers={"Retry-After": "10"}),
+                _mock_response(429, headers={"Retry-After": "10"}),
+                _mock_response(200, text="ok"),
+            ]
+        )
+
+        res = fms._get("https://example.com/test")
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(fms._current_request_interval, 4.5)
 
 
 if __name__ == "__main__":
